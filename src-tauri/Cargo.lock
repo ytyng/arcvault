@@ -73,6 +73,7 @@ version = "0.1.0"
 dependencies = [
  "dirs",
  "encoding_rs",
+ "libc",
  "serde",
  "serde_json",
  "tauri",

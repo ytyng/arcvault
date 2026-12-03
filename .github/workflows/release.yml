@@ -189,6 +189,9 @@ jobs:
 
       # tauri-build は tauri.conf.json の frontendDist (../build) が実在しないと、
       # アプリのコードに到達する前に失敗する。cargo test の前にフロントを作る。
+      - name: Test the build time line of the About window
+        run: pnpm test:about
+
       - name: Build frontend
         run: pnpm build
 
