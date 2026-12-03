@@ -1,3 +1,5 @@
+mod about;
+
 use std::fs::File;
 use std::io::{self, Read, Write};
 use std::path::Path;
@@ -7,7 +9,7 @@ use zip::CompressionMethod;
 use walkdir::WalkDir;
 
 #[cfg(not(target_os = "macos"))]
-use tauri::menu::{AboutMetadata, PredefinedMenuItem, Submenu};
+use tauri::menu::Submenu;
 use tauri::menu::{Menu, MenuItem};
 use tauri::{AppHandle, Manager, Runtime, WebviewUrl, WebviewWindowBuilder};
 
@@ -574,18 +576,30 @@ fn show_licenses_window<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<()> {
     Ok(())
 }
 
-/// The app menu. On macOS it is Tauri's default menu with "Third-Party Licenses" placed
-/// right below "About Arcvault" in the app menu. Windows had no menu bar before, so it
-/// gets only a Help menu holding About and Third-Party Licenses.
+/// The app menu. On macOS it is Tauri's default menu with its About item swapped for one that
+/// opens the app's own About window, and "Third-Party Licenses" placed right below it. Windows
+/// had no menu bar before, so it gets only a Help menu holding About and Third-Party Licenses.
+///
+/// The standard About panel (`PredefinedMenuItem::about`) is not used: its version line is a
+/// single "Version X (Y)" line, with no room for the build time on the line below.
 fn build_menu<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<Menu<R>> {
+    let about = MenuItem::with_id(
+        app,
+        about::ABOUT_ID,
+        format!("About {}", app.package_info().name),
+        true,
+        None::<&str>,
+    )?;
     let licenses = MenuItem::with_id(app, LICENSES_ID, "Third-Party Licenses", true, None::<&str>)?;
 
     #[cfg(target_os = "macos")]
     {
         let menu = Menu::default(app)?;
-        // Menu::default puts the app menu first, with About at position 0.
+        // Menu::default puts the app menu first, with the standard About at position 0.
         let items = menu.items()?;
         if let Some(app_menu) = items.first().and_then(|item| item.as_submenu()) {
+            app_menu.remove_at(0)?;
+            app_menu.insert(&about, 0)?;
             app_menu.insert(&licenses, 1)?;
         }
         Ok(menu)
@@ -593,15 +607,6 @@ fn build_menu<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<Menu<R>> {
 
     #[cfg(not(target_os = "macos"))]
     {
-        let about = PredefinedMenuItem::about(
-            app,
-            Some("About ArcVault"),
-            Some(AboutMetadata {
-                name: Some("ArcVault".into()),
-                version: Some(app.package_info().version.to_string()),
-                ..Default::default()
-            }),
-        )?;
         let help = Submenu::with_items(app, "Help", true, &[&about, &licenses])?;
         Menu::with_items(app, &[&help])
     }
@@ -615,13 +620,24 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .menu(build_menu)
         .on_menu_event(|app, event| {
-            if event.id() == LICENSES_ID {
+            let id = event.id();
+            if id == LICENSES_ID || id == about::ABOUT_ID {
+                let is_about = id == about::ABOUT_ID;
                 // Creating a webview window from a menu event handler can deadlock on
                 // Windows (see WebviewWindowBuilder::new), so do it off that thread.
                 let app = app.clone();
                 std::thread::spawn(move || {
-                    if let Err(e) = show_licenses_window(&app) {
-                        eprintln!("arcvault: failed to show the licenses window: {e}");
+                    // Two quick clicks would otherwise both find no window and both create one
+                    // with the same label. Opening is rare and quick, so one lock is enough.
+                    static OPENING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+                    let _opening = OPENING.lock().unwrap_or_else(|e| e.into_inner());
+                    let (shown, name) = if is_about {
+                        (about::show_about_window(&app), "about")
+                    } else {
+                        (show_licenses_window(&app), "licenses")
+                    };
+                    if let Err(e) = shown {
+                        eprintln!("arcvault: failed to show the {name} window: {e}");
                     }
                 });
             }
@@ -634,6 +650,7 @@ pub fn run() {
             get_desktop_dir,
             get_parent_dir,
             third_party_notices,
+            about::about_info,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

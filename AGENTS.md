@@ -12,6 +12,8 @@ arcvault/
 ├── src/                    # SvelteKit frontend
 │   ├── routes/+page.svelte # Main UI
 │   ├── routes/licenses/    # Third-Party Licenses window
+│   ├── routes/about/       # About window (version + build time)
+│   ├── lib/built.ts        # Formats the build time line of the About window
 │   └── app.html            # HTML template
 ├── src-tauri/              # Tauri/Rust backend
 │   ├── src/lib.rs          # Tauri command definitions
@@ -39,6 +41,7 @@ Defined in `src-tauri/src/lib.rs`:
 - `get_desktop_dir`: Get Desktop folder path
 - `get_parent_dir`: Get parent directory path
 - `third_party_notices`: Return the embedded `THIRD-PARTY-NOTICES.txt` (for the licenses window)
+- `about_info` (`src-tauri/src/about.rs`): Name, version, build time and time zone abbreviation for the About window
 
 ### Excluded Files
 
@@ -116,8 +119,9 @@ pnpm release
   `scripts/generate-third-party-notices.sh` (`pnpm notices`) and committed. `lib.rs` embeds it
   with `include_str!`, and the "Third-Party Licenses" menu item opens the `licenses` window
   (`src/routes/licenses/`, capability `src-tauri/capabilities/licenses.json`). On macOS the
-  item sits right below "About Arcvault" in the app menu (Tauri's default menu with one item
-  inserted); on Windows the app has only a Help menu (About + Third-Party Licenses).
+  item sits right below "About Arcvault" in the app menu (Tauri's default menu with its About
+  item replaced and one item inserted); on Windows the app has only a Help menu (About +
+  Third-Party Licenses).
 - **When you add or update a dependency, run `pnpm notices` again and commit the result.**
   `cargo test` fails if a direct dependency is missing from the file or its version does not
   match `Cargo.lock` / `pnpm-lock.yaml`.
@@ -131,6 +135,37 @@ pnpm release
   come in through devDependencies). If the frontend dependencies change a lot, re-check what
   is bundled with `pnpm exec vite build --sourcemap true` and the `node_modules` paths in the
   source maps.
+
+## About window
+
+About (the app menu on macOS, the Help menu on Windows) opens the app's own `about` window
+(`src/routes/about/`, capability `src-tauri/capabilities/about.json`), not the standard About
+panel. It shows two lines, the format shared by all the desktop apps:
+
+```
+Version 0.3.0
+(2026-12-03 10:20 JST)
+```
+
+The second line is the build time in the **local time zone of the machine showing it**.
+Releases are built by GitHub Actions in UTC, so the build machine's local time must not be
+embedded. The standard panel (`PredefinedMenuItem::about`) can only show one
+"Version X (Y)" line, which is why it is not used.
+
+- `src-tauri/build.rs` embeds `ARCVAULT_BUILT_AT`, the build time in seconds since 1970 (UTC;
+  `SOURCE_DATE_EPOCH` if set). Do not embed a formatted string: it could no longer be converted
+  to local time. On release builds a `rerun-if-changed` on a nonexistent path makes build.rs
+  run every time; development builds leave it out, so their time can be old.
+- The zone abbreviation comes from Rust: `about::zone_abbreviation` calls `localtime_r` at the
+  build time and reads `tm_zone` from the system's tzdata (`JST`, `PDT`, `+04` where the zone
+  has no letters). **Do not switch it to `Intl`**: `Intl.DateTimeFormat(undefined,
+  { timeZoneName: "short" })` depends on the display language, and an English-language Mac in
+  Tokyo gets `GMT+9` from it.
+- Windows has no abbreviations, so `zone` is `None` there and `builtLine` falls back to the
+  WebView's `Intl` name.
+- The date and time are built in the page from `Date`'s local getters (`builtLine` in
+  `src/lib/built.ts`), tested by `pnpm test:about` (`tests/built.test.mts`, run in the
+  release workflow's `test` job) with dates made from local values, since CI runs in UTC.
 
 ## Svelte 5 Runes
 
@@ -158,7 +193,8 @@ When adding new plugins:
 
 Rust unit tests live in `src-tauri/src/lib.rs` (`cd src-tauri && cargo test`, after
 `pnpm build` so that `frontendDist` exists). They also check that `THIRD-PARTY-NOTICES.txt`
-is up to date with the lock files.
+is up to date with the lock files. `src-tauri/src/about.rs` has tests for the embedded
+build time. The About window's date formatting is tested by `pnpm test:about`.
 
 ## Notes
 
