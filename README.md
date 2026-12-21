@@ -77,6 +77,16 @@ pnpm build
 pnpm tauri build
 ```
 
+### Install a local build (macOS)
+
+```bash
+pnpm local-deploy
+```
+
+Builds the app, signs it with the Cyberneura Developer ID, notarizes and staples it, and installs
+it in `/Applications`. It needs the signing certificate and the `cyberneura-notary` notarytool
+Keychain profile.
+
 ### Release
 
 Releases follow the version in `src-tauri/tauri.conf.json` on `main`. Every push
