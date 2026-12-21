@@ -1,6 +1,6 @@
 {
   "name": "arcvault",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "",
   "type": "module",
   "scripts": {
@@ -12,6 +12,7 @@
     "tauri": "tauri",
     "release": "bash scripts/release.sh",
     "notices": "bash scripts/generate-third-party-notices.sh",
+    "local-deploy": "./scripts/local-deploy.sh",
     "test:about": "node --experimental-strip-types --test tests/built.test.mts"
   },
   "license": "MIT",

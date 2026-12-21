@@ -1,16 +1,16 @@
 #!/usr/bin/env bash
-# 配布物に含まれる依存ライブラリのライセンスを THIRD-PARTY-NOTICES.txt に書き出す。
-# `pnpm notices` から呼ばれる。依存を足したり上げたりしたら流し直してコミットする
-# (lib.rs のテストが、直接依存がこのファイルに載っているかを見る)。
+# Write the licenses of dependencies included in the distributed build to THIRD-PARTY-NOTICES.txt.
+# Called from `pnpm notices`. Rerun and commit whenever dependencies are added or upgraded
+# (a test in lib.rs checks that the direct dependencies are listed in this file).
 #
-# Rust 側は cargo-about (`cargo install cargo-about --locked --features cli`)、
-# 設定は src-tauri/about.toml、書式は src-tauri/about.hbs。
-# npm 側は package.json の dependencies に、BUNDLED_RUNTIME に並べた package を足して
-# node_modules から読む。devDependencies は基本的に配布物に入らないが、SvelteKit では
-# svelte / @sveltejs/kit が devDependencies のまま runtime として bundle される。
-# `vite build --sourcemap true` の sourcemap に出てくる node_modules を調べた結果
-# (2026-09-28) の差分が svelte / @sveltejs/kit / esm-env (両者の依存) で、それを
-# BUNDLED_RUNTIME に列挙している。フロントの依存を大きく変えた時は同じ方法で調べ直す。
+# The Rust side uses cargo-about (`cargo install cargo-about --locked --features cli`),
+# configured by src-tauri/about.toml and formatted by src-tauri/about.hbs.
+# The npm side reads from node_modules: the dependencies in package.json plus the packages
+# listed in BUNDLED_RUNTIME. devDependencies normally do not ship, but with SvelteKit
+# svelte / @sveltejs/kit stay in devDependencies and are still bundled as runtime.
+# Checking the node_modules that appear in the sourcemaps of `vite build --sourcemap true`
+# (2026-09-28), the difference was svelte / @sveltejs/kit / esm-env (a dependency of both),
+# which are listed in BUNDLED_RUNTIME. Recheck the same way after major frontend dependency changes.
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
@@ -26,8 +26,8 @@ if [ ! -d node_modules ]; then
   exit 1
 fi
 
-# 同じディレクトリに作る。別ファイルシステムの /tmp からの mv はコピーになり、途中で
-# 止まると壊れた出力が残る
+# Create it in the same directory. A mv from /tmp on another filesystem becomes a copy, and
+# an interruption would leave a broken output behind
 TMP=$(mktemp "${OUT}.XXXXXX")
 trap 'rm -f "$TMP"' EXIT
 
@@ -48,9 +48,9 @@ HEADER
   node - <<'NODE'
 const fs = require("fs");
 const path = require("path");
-// devDependencies のまま bundle される runtime。[名前, 探し始める package] で、
-// 直下の node_modules に無い推移依存 (esm-env) は、それを使う package の隣から引く
-// (pnpm は依存を `.pnpm/<pkg>@<ver>/node_modules/` に並べる)。
+// Runtime bundled while still in devDependencies. [name, package to start the lookup from];
+// transitive deps not directly under node_modules (esm-env) are resolved next to the package using them
+// (pnpm lays out dependencies as `.pnpm/<pkg>@<ver>/node_modules/`).
 const BUNDLED_RUNTIME = [
   ["svelte", null],
   ["@sveltejs/kit", null],
@@ -59,7 +59,7 @@ const BUNDLED_RUNTIME = [
 const packageDir = (name, from) => {
   if (!from) return fs.realpathSync(path.join("node_modules", name));
   const fromDir = fs.realpathSync(path.join("node_modules", from));
-  // fromDir は .pnpm/<pkg>@<ver>/node_modules/<from> (scope 付きなら 1 段深い)
+  // fromDir is .pnpm/<pkg>@<ver>/node_modules/<from> (one level deeper if scoped)
   const depth = from.startsWith("@") ? 2 : 1;
   let base = fromDir;
   for (let i = 0; i < depth; i++) base = path.dirname(base);
@@ -73,7 +73,7 @@ for (const [name, from] of deps) {
   const dir = packageDir(name, from);
   const pkg = JSON.parse(fs.readFileSync(path.join(dir, "package.json"), "utf8"));
   const repo = typeof pkg.repository === "string" ? pkg.repository : pkg.repository?.url;
-  // LICENSE.spdx のような SPDX のメタデータは本文ではないので除く
+  // Skip SPDX metadata such as LICENSE.spdx, which is not the license text
   const files = fs
     .readdirSync(dir)
     .filter((f) => /^(LICEN[CS]E|COPYING|NOTICE)/i.test(f) && !/\.spdx$/i.test(f))
@@ -85,7 +85,7 @@ for (const [name, from] of deps) {
   console.log(`  ${name} ${pkg.version}${repo ? ` (${repo})` : ""}`);
   console.log("");
   if (files.length === 0) {
-    // 本文が同梱されていない package。表記と配布元だけ残す
+    // Package without a bundled license text. Keep only the license expression and the source
     console.log("The package does not ship its license text; see the repository above.");
     console.log("");
     continue;
@@ -105,7 +105,7 @@ NODE
 
 HEADER
 
-  # --fail: ライセンスを特定できない crate があれば警告で省略せず失敗させる
+  # --fail: fail instead of warning and omitting when a crate's license cannot be determined
   cargo about generate --manifest-path src-tauri/Cargo.toml --locked --fail src-tauri/about.hbs
 } > "$TMP"
 

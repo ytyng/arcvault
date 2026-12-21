@@ -1,4 +1,6 @@
 mod about;
+#[cfg(target_os = "macos")]
+mod quit;
 
 use std::fs::File;
 use std::io::{self, Read, Write};
@@ -115,7 +117,7 @@ fn get_zip_options() -> SimpleFileOptions {
         .compression_level(Some(6))
 }
 
-/// macOS が勝手に作るファイル・フォルダかどうか。
+/// Whether this is a file or folder that macOS creates on its own.
 fn is_macos_junk_name(name: &str) -> bool {
     name == ".DS_Store" || name == "__MACOSX" || name.starts_with("._")
 }
@@ -128,9 +130,9 @@ fn add_directory_to_zip<W: Write + io::Seek>(
 ) -> io::Result<()> {
     let options = get_zip_options();
 
-    // filter_entry で枝ごと落とす。エントリを 1 つずつ弾くだけだと、`__MACOSX`
-    // 自身はスキップされてもその中身は walk され、ZIP に入ってしまう。
-    // depth 0 (ドロップされたフォルダ自身) は名前に関わらず対象にする。
+    // Drop whole subtrees in filter_entry. Rejecting entries one by one would skip `__MACOSX`
+    // itself but still walk its contents, which would end up in the ZIP.
+    // Depth 0 (the dropped folder itself) is always included regardless of its name.
     let walker = WalkDir::new(source_dir).into_iter().filter_entry(|e| {
         e.depth() == 0
             || e.file_name()
@@ -601,6 +603,7 @@ fn build_menu<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<Menu<R>> {
             app_menu.remove_at(0)?;
             app_menu.insert(&about, 0)?;
             app_menu.insert(&licenses, 1)?;
+            replace_quit(app, app_menu)?;
         }
         Ok(menu)
     }
@@ -612,15 +615,45 @@ fn build_menu<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<Menu<R>> {
     }
 }
 
+/// Puts `quit::menu_item` where Menu::default's Quit (a `terminate:` item) was, so that ⌘Q asks
+/// first while a click on the menu item still quits at once.
+#[cfg(target_os = "macos")]
+fn replace_quit<R: Runtime>(
+    app: &AppHandle<R>,
+    app_menu: &tauri::menu::Submenu<R>,
+) -> tauri::Result<()> {
+    let position = app_menu.items()?.iter().position(|item| {
+        item.as_predefined_menuitem()
+            .and_then(|item| item.text().ok())
+            .is_some_and(|text| text.starts_with("Quit"))
+    });
+    if let Some(position) = position {
+        app_menu.remove_at(position)?;
+        app_menu.insert(&quit::menu_item(app)?, position)?;
+    }
+    Ok(())
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_store::Builder::default().build())
         .plugin(tauri_plugin_dialog::init())
+        .setup(|_app| {
+            #[cfg(target_os = "macos")]
+            quit::watch_command_q(_app.handle());
+            Ok(())
+        })
         .menu(build_menu)
         .on_menu_event(|app, event| {
             let id = event.id();
+            #[cfg(target_os = "macos")]
+            if id == quit::MENU_ID {
+                // Only a click: the item has no shortcut (see quit::menu_item)
+                app.exit(0);
+                return;
+            }
             if id == LICENSES_ID || id == about::ABOUT_ID {
                 let is_about = id == about::ABOUT_ID;
                 // Creating a webview window from a menu event handler can deadlock on
@@ -652,6 +685,17 @@ pub fn run() {
             third_party_notices,
             about::about_info,
         ])
+        // The app does not quit while About or Third-Party Licenses is left open, and a ⌘Q then
+        // has no main window to put its sheet on, so close them together with main
+        .on_window_event(|window, event| {
+            if window.label() == "main" && matches!(event, tauri::WindowEvent::Destroyed) {
+                for label in [about::ABOUT_ID, LICENSES_ID] {
+                    if let Some(other) = window.app_handle().get_webview_window(label) {
+                        let _ = other.close();
+                    }
+                }
+            }
+        })
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
 }
@@ -660,11 +704,11 @@ pub fn run() {
 mod tests {
     use super::*;
 
-    /// テスト専用の一時ディレクトリを作る。
+    /// Create a temporary directory just for this test.
     ///
-    /// 名前を固定すると、同時に走った別の cargo test や、たまたま同名の
-    /// ディレクトリを持っていたローカル環境の中身を消してしまう。
-    /// プロセス ID と連番で必ず一意にする。
+    /// A fixed name could wipe out the contents of another cargo test running at the same time,
+    /// or of a local directory that happens to have the same name.
+    /// Always make it unique with the process ID and a counter.
     fn temp_test_dir(label: &str) -> std::path::PathBuf {
         use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -679,11 +723,11 @@ mod tests {
         dir
     }
 
-    /// 配布物に入る直接依存の crate 名を Cargo.toml から拾う。`[dependencies]` と
-    /// `[target.'cfg(..)'.dependencies]` の `name = ...` の 1 行書式だけを見る
-    /// (`[dependencies.foo]` 形式は拾えない)。build / dev 依存は配布物に入らないので除く。
-    /// 配布しないターゲット (Linux) 専用の target 依存を足すと、about.toml の targets の
-    /// 外なので notices に載らず、このテストが落ちる。その時はここで除外する。
+    /// Collect the crate names of direct dependencies that ship in the build from Cargo.toml. Only
+    /// looks at one-line `name = ...` entries under `[dependencies]` and `[target.'cfg(..)'.dependencies]`
+    /// (the `[dependencies.foo]` form is not picked up). Build / dev deps do not ship, so they are skipped.
+    /// A target dependency only for a target we do not ship (Linux) is outside the targets in
+    /// about.toml, so it is missing from the notices and this test fails. Exclude it here in that case.
     fn direct_rust_dependencies(manifest: &str) -> Vec<String> {
         let mut section = String::new();
         let mut names = Vec::new();
@@ -705,16 +749,16 @@ mod tests {
         names
     }
 
-    /// Windows の checkout は autocrlf で CRLF になるので、行末を揃えてから読む
-    /// (`"\nimporters:\n"` のような改行込みの検索が外れる)。
+    /// A Windows checkout gets CRLF from autocrlf, so normalize line endings before reading
+    /// (otherwise searches that include newlines, like `"\nimporters:\n"`, miss).
     fn lf(text: &str) -> String {
         text.replace("\r\n", "\n")
     }
 
-    /// THIRD-PARTY-NOTICES.txt の "Used by:" ブロックに並ぶ (package 名, version)。
-    /// 生成物のエントリは区切り線 → `License: ...` → 空行 → "Used by:" の並びなので、
-    /// その並びだけをブロックとして読む (ライセンス本文に同じ字面があっても数えない)。
-    /// npm 側と Rust 側は "# Rust crates" の見出しで分かれている。
+    /// (package name, version) pairs listed in the "Used by:" blocks of THIRD-PARTY-NOTICES.txt.
+    /// Each generated entry is separator line -> `License: ...` -> blank line -> "Used by:",
+    /// so only that sequence is read as a block (the same text inside a license body is not counted).
+    /// The npm side and the Rust side are separated by the "# Rust crates" heading.
     fn packages_in_notices(notices: &str, section: &str) -> Vec<(String, String)> {
         let text = match section {
             "npm" => notices.split("# Rust crates").next(),
@@ -746,7 +790,7 @@ mod tests {
         packages
     }
 
-    /// Cargo.lock の [[package]] ブロック。(name, version, dependencies の行)。
+    /// [[package]] blocks of Cargo.lock: (name, version, dependency lines).
     fn locked_rust_packages(lock: &str) -> Vec<(String, String, Vec<String>)> {
         lock.split("[[package]]")
             .skip(1)
@@ -768,8 +812,8 @@ mod tests {
             .collect()
     }
 
-    /// Cargo.lock が arcvault の直接依存 `name` に選んだ version。同じ crate が 2 つ以上の
-    /// version で入っている時は、ルートの dependencies に `name version` の形で書かれる。
+    /// The version Cargo.lock picked for arcvault's direct dependency `name`. When the same crate is
+    /// present in two or more versions, the root dependencies list it as `name version`.
     fn resolved_rust_version(lock: &[(String, String, Vec<String>)], name: &str) -> String {
         let root = lock
             .iter()
@@ -780,7 +824,7 @@ mod tests {
             .iter()
             .find(|dep| *dep == name || dep.starts_with(&format!("{name} ")))
             .unwrap_or_else(|| panic!("{name} is not a dependency of arcvault in Cargo.lock"));
-        // 同名同 version で source が違う時は `name version (source)` になるので 2 語目だけ
+        // Same name and version from different sources becomes `name version (source)`, so take only the 2nd word
         match entry.split(' ').nth(1) {
             Some(version) => version.to_string(),
             None => {
@@ -798,9 +842,9 @@ mod tests {
         }
     }
 
-    /// pnpm-lock.yaml の importers の `.` (このプロジェクト) が `group`
-    /// (dependencies / devDependencies) に選んだ (name, version)。
-    /// `name:` → `specifier:` → `version:` の 3 行で並ぶ。
+    /// The (name, version) pairs that the `.` importer (this project) in pnpm-lock.yaml picked
+    /// for `group` (dependencies / devDependencies).
+    /// Listed as three lines: `name:` -> `specifier:` -> `version:`.
     fn resolved_npm_versions(lock: &str, group: &str) -> Vec<(String, String)> {
         let importer = lock
             .split("\nimporters:\n")
@@ -827,7 +871,7 @@ mod tests {
             {
                 name = key.trim_end_matches(':').trim_matches('\'').to_string();
             } else if let Some(version) = line.strip_prefix("        version: ") {
-                // peer 依存の括弧は notices の version には無い
+                // The peer-dependency parentheses are not part of the version in the notices
                 let version = version.split('(').next().unwrap_or(version).trim();
                 resolved.push((name.clone(), version.to_string()));
             }
@@ -835,12 +879,12 @@ mod tests {
         resolved
     }
 
-    /// devDependencies のまま runtime として bundle される package
-    /// (scripts/generate-third-party-notices.sh の BUNDLED_RUNTIME のうち、直接依存のもの)。
+    /// Packages that stay in devDependencies but are bundled as runtime
+    /// (the direct dependencies among BUNDLED_RUNTIME in scripts/generate-third-party-notices.sh).
     const BUNDLED_DEV_DEPENDENCIES: [&str; 2] = ["svelte", "@sveltejs/kit"];
 
-    /// 直接依存が、Cargo.lock が選んだ version で載っているか。名前だけだと、上げた依存の
-    /// 旧 version が推移依存として残っている時に通ってしまう。
+    /// Whether each direct dependency is listed at the version Cargo.lock picked. Checking only the name
+    /// would pass when the old version of an upgraded dependency remains as a transitive dependency.
     #[test]
     fn third_party_notices_list_every_direct_rust_dependency() {
         // Arrange
@@ -864,8 +908,8 @@ mod tests {
         );
     }
 
-    /// 載っている crate の version が Cargo.lock と食い違えば、依存を上げたのに
-    /// `pnpm notices` を流していない。
+    /// If a listed crate's version disagrees with Cargo.lock, a dependency was upgraded without
+    /// running `pnpm notices`.
     #[test]
     fn third_party_notices_match_cargo_lock_versions() {
         // Arrange
@@ -886,9 +930,9 @@ mod tests {
         );
     }
 
-    /// npm の直接依存 (dependencies と、bundle される devDependencies) が pnpm-lock.yaml の
-    /// 選んだ version で載っているか。notices の npm 側は node_modules の package.json から
-    /// 書くので、lock を更新して install と再生成を忘れると古い version のまま残る。
+    /// Whether npm direct dependencies (dependencies, plus bundled devDependencies) are listed at the
+    /// version pnpm-lock.yaml picked. The npm side of the notices is written from package.json files in
+    /// node_modules, so updating the lock but forgetting to install and regenerate leaves old versions.
     #[test]
     fn third_party_notices_list_every_npm_runtime_dependency() {
         // Arrange
@@ -921,8 +965,8 @@ mod tests {
         );
     }
 
-    /// notices の npm 側の全 package が pnpm-lock.yaml の packages にその version で
-    /// あるか (推移依存の esm-env も含む)。
+    /// Whether every npm package in the notices exists in the packages of pnpm-lock.yaml at that
+    /// version (including the transitive dependency esm-env).
     #[test]
     fn third_party_notices_match_pnpm_lock_versions() {
         // Arrange
@@ -947,7 +991,7 @@ mod tests {
         );
     }
 
-    /// Windows の checkout (CRLF) でも同じ結果になること。
+    /// A Windows checkout (CRLF) gives the same result.
     #[test]
     fn notices_parsers_accept_crlf() {
         // Arrange
@@ -1083,8 +1127,8 @@ mod tests {
 
     #[test]
     fn add_directory_to_zip_excludes_macos_junk() {
-        // Windows で開いたときに .DS_Store や ._ ファイルが見えないことが
-        // このアプリの売りなので、除外は落とせない。
+        // Keeping .DS_Store and ._ files out of archives opened on Windows is a key feature
+        // of this app, so the exclusion must not be dropped.
         let dir = temp_test_dir("junk_exclusion");
         std::fs::create_dir_all(dir.join("sub")).unwrap();
         std::fs::create_dir_all(dir.join("__MACOSX")).unwrap();
@@ -1130,7 +1174,7 @@ mod tests {
             .map(|i| archive.by_index(i).unwrap().name().to_string())
             .collect();
 
-        // ZIP のエントリ名は仕様上つねに `/` 区切り (Windows でも `\` にしない)
+        // ZIP entry names are always `/`-separated by spec (never `\`, even on Windows)
         assert!(names.iter().all(|n| !n.contains('\\')), "{:?}", names);
         assert!(names.contains(&"top/sub/nested.txt".to_string()), "{:?}", names);
 
@@ -1139,7 +1183,7 @@ mod tests {
 
     #[test]
     fn stored_files_are_deflated() {
-        // 無圧縮や未対応の方式にすると Windows の標準機能で開けなくなる
+        // Stored or unsupported methods would make the archive unopenable with Windows built-in tools
         let dir = temp_test_dir("compression");
         std::fs::write(dir.join("a.txt"), b"hello hello hello hello").unwrap();
 

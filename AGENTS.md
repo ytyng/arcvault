@@ -70,7 +70,17 @@ pnpm tauri icon /path/to/icon.png
 
 # Release: bump the version and push it; the push triggers the GitHub Actions build
 pnpm release
+
+# Build, sign, notarize and staple the .app, then install it in /Applications (macOS only)
+pnpm local-deploy
 ```
+
+`pnpm local-deploy` (`scripts/local-deploy.sh` + `scripts/notarize-app.sh`, copied from
+cyberneura/stashling) signs with `Developer ID Application: Cyberneura K.K.` and notarizes with
+the Keychain profile `cyberneura-notary` (override with `NOTARY_PROFILE`). It checks the
+notarization credentials before building, does not let Tauri notarize (the notarization
+`APPLE_*` variables and `APPLE_CERTIFICATE*` are unset, so the Keychain identity signs), notarizes and staples once after the build, and swaps the app into `/Applications` with `mv`
+from the same volume, putting the previous version back on failure. It is also in `.j-menu.yaml`.
 
 ## Release
 
@@ -166,6 +176,29 @@ embedded. The standard panel (`PredefinedMenuItem::about`) can only show one
 - The date and time are built in the page from `Date`'s local getters (`builtLine` in
   `src/lib/built.ts`), tested by `pnpm test:about` (`tests/built.test.mts`, run in the
   release workflow's `test` job) with dates made from local values, since CI runs in UTC.
+
+## Quitting with ⌘Q (macOS)
+
+⌘Q does not quit at once: it shows a "Quit <productName>?" sheet on the main window, and Quit or
+a second ⌘Q quits. Clicking Quit in the app menu still quits without asking. Ported from
+cyberneura/dagscape (`src-tauri/src/quit.rs`):
+
+- An `NSEvent` local monitor (keyDown), installed in `setup` on the main thread, sees ⌘Q before
+  the menu's key equivalent and drops it. It matches the character ⌘ produces (the menu's layer),
+  falls back to the Q key position for non-ASCII layouts, lets Shift / Option / Control through,
+  and ignores key repeat (holding ⌘Q must not answer the question).
+- While another sheet (the file or folder picker) is on the main window, ⌘Q is only swallowed:
+  the question would be hidden behind it and a second ⌘Q would quit unseen.
+- `Menu::default`'s Quit calls `terminate:` directly and cannot tell a click from ⌘Q, so
+  `replace_quit` swaps it for a plain `Quit <productName>` item **without a shortcut** whose click calls
+  `app.exit(0)`. With a shortcut, a ⌘Q the monitor does not see (a menu being tracked) would quit
+  without asking. The menu therefore no longer shows "⌘Q".
+- The Dock's Quit, logging out and shutting down go through `terminate:` and are not affected.
+- Closing the main window also closes About and Third-Party Licenses (`on_window_event`), so the
+  app quits instead of living on with no window to put the sheet on.
+- Known limitation, shared with dagscape: the dialog's answer arrives on another thread, so a ⌘Q
+  in the instant between clicking Cancel and the flag being cleared still quits.
+- Windows keeps the default behaviour.
 
 ## Svelte 5 Runes
 
