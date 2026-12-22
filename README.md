@@ -21,6 +21,7 @@ A macOS desktop application for creating Windows-compatible ZIP files.
 - **Extraction**: Drop a `.zip` to extract it, with Shift-JIS (CP932) filenames decoded without mojibake
 - **Password Protected Archives**: Prompts for a password when the archive is encrypted
 - **Optional Text Conversion**: Converts Shift-JIS text files to UTF-8 during extraction
+- **Check for Updates…**: Checks the latest GitHub Release from the menu (macOS: the app menu; Windows: Help) and installs it after you confirm. There is no automatic check
 
 ## Download
 
@@ -115,7 +116,10 @@ version reaches `brew install --cask ytyng/tap/arcvault` on the tap's next succe
 macOS signing requires these repository secrets (set once via `gh secret set`):
 `APPLE_CERTIFICATE` (base64 of the Developer ID `.p12`), `APPLE_CERTIFICATE_PASSWORD`,
 `APPLE_SIGNING_IDENTITY`, `APPLE_ID`, `APPLE_PASSWORD` (an app-specific password),
-and `APPLE_TEAM_ID`.
+and `APPLE_TEAM_ID`. Both platforms also need `TAURI_SIGNING_PRIVATE_KEY` and
+`TAURI_SIGNING_PRIVATE_KEY_PASSWORD`, the key that signs the update files for Check for Updates
+(made with `pnpm tauri signer generate`; its public key is `plugins.updater.pubkey` in
+`src-tauri/tauri.conf.json`). Losing it means installed apps can no longer be updated.
 
 ## Usage
 
