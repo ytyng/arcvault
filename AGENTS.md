@@ -16,7 +16,9 @@ arcvault/
 │   ├── lib/built.ts        # Formats the build time line of the About window
 │   └── app.html            # HTML template
 ├── src-tauri/              # Tauri/Rust backend
-│   ├── src/lib.rs          # Tauri command definitions
+│   ├── src/lib.rs          # Tauri command definitions, menu
+│   ├── src/update.rs       # Check for Updates… (tauri-plugin-updater, all in Rust)
+│   ├── src/jobs.rs         # Archive jobs vs. installing an update (one lock)
 │   ├── Cargo.toml          # Rust dependencies
 │   └── capabilities/       # Tauri permissions
 └── static/                 # Static files
@@ -33,6 +35,9 @@ arcvault/
 ### Tauri Commands
 
 Defined in `src-tauri/src/lib.rs`:
+
+Each of `zip_folder` / `zip_files` / `unzip_archive` holds a `jobs::Job` while it runs (see
+"Updates").
 
 - `zip_folder`: Compress a single folder to ZIP
 - `zip_files`: Compress multiple files/folders to ZIP
@@ -91,11 +96,27 @@ from the same volume, putting the previous version back on failure. It is also i
   run. The decision is "is this version released", not "did the diff touch the version", so
   squash / rebase / direct push all behave the same, and a failed release is retried by
   pushing the fix (no path filter for the same reason).
-- `build` makes macOS (universal dmg, Developer ID signed + notarized) and Windows (unsigned
-  NSIS exe) via `tauri-apps/tauri-action` into a draft Release. tauri-action notarizes only the
+- `build` makes macOS (universal dmg plus the `Arcvault.app.tar.gz` update file, Developer ID
+  signed + notarized) and Windows (unsigned NSIS exe) via `tauri-apps/tauri-action` into a draft
+  Release. `src-tauri/tauri.release.conf.json` (passed with `--config`, CI only) turns on
+  `bundle.createUpdaterArtifacts`; in `tauri.conf.json` it would make every local build require
+  `TAURI_SIGNING_PRIVATE_KEY`. `--bundles app,dmg` is needed on macOS because `--bundles dmg`
+  alone makes no `.app.tar.gz`. Both legs need `TAURI_SIGNING_PRIVATE_KEY` /
+  `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` (the updater key, kept in 1Password; losing it means
+  installed apps can no longer be updated), checked before the build. tauri-action picks a
+  Release by tag without looking at `draft`, so the build job refuses to upload when
+  `v<version>` is already published. tauri-action notarizes only the
   `.app`, so the macOS leg then notarizes and staples the dmg with `notarytool` / `stapler` and
   swaps it for the unnotarized one in the draft (by the `releaseId` tauri-action reports); `publish` flips the draft to
-  published only after both legs succeed. A draft left by a failed run is reused by the
+  published only after both legs succeed.
+- tauri-action's own `latest.json` is off (`includeUpdaterJson: false`): both matrix legs read,
+  extend and re-upload it without a lock, so one platform can vanish. `publish` instead downloads
+  the draft's update files and `.sig`s, and `scripts/make-latest-json.sh` verifies every
+  signature against `plugins.updater.pubkey` (key id, Ed25519 over the file, trusted comment,
+  `version:` equal to the release) before writing it; then it is attached and the Release
+  published. A key that does not match `pubkey` is only a warning in the build, so this check is
+  what stops such a release. Publishing marks the Release Latest only when no newer version is
+  Latest already, since Check for Updates follows `releases/latest`. A draft left by a failed run is reused by the
   re-run of the same version.
 - `pull_request` runs only the `test` job (`plan` is skipped, so `build` / `publish` are
   skipped with it). The PR concurrency group is per commit so PR checks never queue behind
@@ -122,6 +143,50 @@ from the same volume, putting the previous version back on failure. It is also i
 - Homebrew: the cask lives in `ytyng/homebrew-tap` (`brew install --cask ytyng/tap/arcvault`).
   The tap updates itself hourly from the latest published Release, so nothing here pushes
   to it and no tap token is needed in this repository.
+
+## Updates
+
+Check for Updates… (macOS app menu after About and Third-Party Licenses; the Help menu on Windows,
+in the same order) is the only check: there is no automatic one. `src-tauri/src/update.rs` does it
+all in Rust, so the webview has no updater permission and there is no npm package for it:
+
+- It reads `plugins.updater.endpoints` in `tauri.conf.json`
+  (`releases/latest/download/latest.json`) and asks "Install and Restart / Later". Nothing is
+  downloaded or installed without that answer.
+- The menu item is the progress display (`Downloading Update… NN%`, then `Installing Update…`)
+  and stays disabled while it runs; an `AtomicBool` also stops clicks queued before it was
+  disabled. The check times out after 30 s and the download after 15 min (the plugin has no
+  timeout of its own, and a stalled connection would leave the item disabled).
+- The download is verified against `plugins.updater.pubkey`. `requireSignedVersion` is on, so a
+  signature without `version:` in its trusted comment, or with another version, is refused.
+- **Archive jobs**: the restart (and on Windows the NSIS installer, which closes the app) would
+  cut an archive off half written. `jobs.rs` keeps one lock over the running jobs and the update:
+  after "Install and Restart", the update stops with a message if a job is running, and once it
+  goes ahead new jobs are refused with an error until it ends (they are allowed again when the
+  update fails).
+  The lock is per process: on Windows, where several ArcVault processes can run, the installer
+  can still close another process in the middle of a job.
+- On macOS the update is offered only when the executable is inside `<name>.app/Contents/MacOS`.
+  Elsewhere (`pnpm tauri dev` runs `target/debug/arcvault`) the plugin would install over the
+  executable's own directory, so the app says it cannot update itself.
+- On macOS the app restarts with `AppHandle::restart()`. It reuses the launch arguments, which
+  is fine because the app opens nothing it is given at launch. On Windows the plugin runs the
+  NSIS installer, which relaunches the app, and exits the process. The plugin's default
+  `on_before_exit` (clear every resource, hide the windows) is replaced by one that only saves
+  `settings.json` (the process then exits without the store's own save on exit), so a refused
+  installer start leaves the app usable and shows the error.
+- Dialogs get the main window as parent (sheets on macOS). Without one, rfd shows a
+  `CFUserNotification` system alert that is not tied to the window. ⌘Q is swallowed while one of
+  them is open (see "Quitting with ⌘Q").
+
+Do not replace the key pair after a release: installed apps verify with the public key built into
+them. To try an update locally, generate a throwaway key (`pnpm tauri signer generate --ci -p <pw>
+-w <file>`), build the new version with `TAURI_SIGNING_PRIVATE_KEY=<file>`,
+`TAURI_SIGNING_PRIVATE_KEY_PASSWORD=<pw>`, `--bundles app --config src-tauri/tauri.release.conf.json`
+and a `--config` file that sets that key's `pubkey`, and the old one with a lower `version`, an
+`http://127.0.0.1:<port>/latest.json` endpoint and `dangerousInsecureTransportProtocol: true`.
+Write `latest.json` by hand (`darwin-aarch64` / `darwin-x86_64` pointing at the `.app.tar.gz`,
+with the `.sig` file's content) and serve it with the `.app.tar.gz`.
 
 ## Third-Party Licenses
 
@@ -215,6 +280,7 @@ Plugins in use:
 - `tauri-plugin-store`: Settings persistence
 - `tauri-plugin-dialog`: Native save dialog
 - `tauri-plugin-opener`: Open files/URLs
+- `tauri-plugin-updater`: Check for Updates… (Rust only; no capability, no npm package)
 
 When adding new plugins:
 1. Add dependency to `src-tauri/Cargo.toml`
