@@ -1,5 +1,6 @@
 mod about;
 mod jobs;
+mod pending_zip;
 #[cfg(target_os = "macos")]
 mod quit;
 mod update;
@@ -8,6 +9,7 @@ use std::fs::File;
 use std::io::{self, Read, Write};
 use std::path::Path;
 use serde::{Deserialize, Serialize};
+use pending_zip::PendingZip;
 use zip::write::SimpleFileOptions;
 use zip::CompressionMethod;
 use walkdir::WalkDir;
@@ -64,32 +66,10 @@ fn canonicalize_path(path: &str) -> Result<std::path::PathBuf, String> {
         .map_err(|e| format!("Failed to resolve path: {}", e))
 }
 
-/// Returns path with sequential number if file with same name exists
-fn get_unique_output_path(base_path: &Path) -> std::path::PathBuf {
-    if !base_path.exists() {
-        return base_path.to_path_buf();
-    }
-
-    let parent = base_path.parent().unwrap_or(Path::new("."));
-    let stem = base_path.file_stem().and_then(|s| s.to_str()).unwrap_or("archive");
-    let extension = base_path.extension().and_then(|e| e.to_str()).unwrap_or("zip");
-
-    let mut counter = 1;
-    loop {
-        let new_name = format!("{}_{}.{}", stem, counter, extension);
-        let new_path = parent.join(&new_name);
-        if !new_path.exists() {
-            return new_path;
-        }
-        counter += 1;
-    }
-}
-
 /// Returns a unique directory path by appending `_N` to the whole folder name.
 ///
-/// Unlike `get_unique_output_path` (which is file-oriented and splits off an
-/// extension), this keeps the name intact — extracting `foo.zip` into an
-/// existing `foo/` yields `foo_1`, not `foo_1.zip`, and stems containing dots
+/// The name is kept intact: extracting `foo.zip` into an existing `foo/`
+/// yields `foo_1`, not `foo_1.zip`, and stems containing dots
 /// (e.g. `archive.backup`) are not rewritten.
 fn get_unique_dir_path(base_path: &Path) -> std::path::PathBuf {
     if !base_path.exists() {
@@ -220,12 +200,9 @@ async fn zip_folder(
         .and_then(|n| n.to_str())
         .unwrap_or("archive");
 
-    let base_output_path = output_dir_path.join(format!("{}.zip", folder_name));
-    let output_path = get_unique_output_path(&base_output_path);
-
     // Create ZIP file
-    let file = match File::create(&output_path) {
-        Ok(f) => f,
+    let (pending, file) = match PendingZip::create(&output_dir_path, folder_name) {
+        Ok(created) => created,
         Err(e) => return ZipResult::error(format!("Failed to create ZIP file: {}", e)),
     };
 
@@ -238,9 +215,15 @@ async fn zip_folder(
         return ZipResult::error(format!("Failed to compress: {}", e));
     }
 
-    if let Err(e) = zip.finish() {
-        return ZipResult::error(format!("Failed to finalize ZIP: {}", e));
-    }
+    let file = match zip.finish() {
+        Ok(f) => f,
+        Err(e) => return ZipResult::error(format!("Failed to finalize ZIP: {}", e)),
+    };
+
+    let output_path = match pending.complete(file) {
+        Ok(p) => p,
+        Err(e) => return ZipResult::error(format!("Failed to rename the finished ZIP: {}", e)),
+    };
 
     match output_path.to_str() {
         Some(s) => ZipResult::success(s.to_string()),
@@ -269,12 +252,9 @@ async fn zip_files(
         Err(e) => return ZipResult::error(e),
     };
 
-    let base_output_path = output_dir_path.join(format!("{}.zip", archive_name));
-    let output_path = get_unique_output_path(&base_output_path);
-
     // Create ZIP file
-    let file = match File::create(&output_path) {
-        Ok(f) => f,
+    let (pending, file) = match PendingZip::create(&output_dir_path, &archive_name) {
+        Ok(created) => created,
         Err(e) => return ZipResult::error(format!("Failed to create ZIP file: {}", e)),
     };
 
@@ -327,9 +307,15 @@ async fn zip_files(
         }
     }
 
-    if let Err(e) = zip.finish() {
-        return ZipResult::error(format!("Failed to finalize ZIP: {}", e));
-    }
+    let file = match zip.finish() {
+        Ok(f) => f,
+        Err(e) => return ZipResult::error(format!("Failed to finalize ZIP: {}", e)),
+    };
+
+    let output_path = match pending.complete(file) {
+        Ok(p) => p,
+        Err(e) => return ZipResult::error(format!("Failed to rename the finished ZIP: {}", e)),
+    };
 
     match output_path.to_str() {
         Some(s) => ZipResult::success(s.to_string()),
@@ -1128,25 +1114,6 @@ mod tests {
         let root = Path::new("C:\\extract");
         assert!(safe_extract_path(root, "C:\\evil.txt").is_none());
         assert!(safe_extract_path(root, "C:/evil.txt").is_none());
-    }
-
-    #[test]
-    fn unique_output_path_appends_a_counter_before_the_extension() {
-        let dir = temp_test_dir("unique_output");
-
-        // Non-existent path is returned unchanged.
-        let missing = dir.join("foo.zip");
-        assert_eq!(get_unique_output_path(&missing), missing);
-
-        let existing = dir.join("archive.zip");
-        std::fs::write(&existing, b"").unwrap();
-        assert_eq!(get_unique_output_path(&existing), dir.join("archive_1.zip"));
-
-        // Keeps counting up while the candidate is taken.
-        std::fs::write(dir.join("archive_1.zip"), b"").unwrap();
-        assert_eq!(get_unique_output_path(&existing), dir.join("archive_2.zip"));
-
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
