@@ -18,6 +18,7 @@ arcvault/
 ├── src-tauri/              # Tauri/Rust backend
 │   ├── src/lib.rs          # Tauri command definitions, menu
 │   ├── src/update.rs       # Check for Updates… (tauri-plugin-updater, all in Rust)
+│   ├── src/pending_zip.rs  # <name>.processing.zip until the ZIP is complete
 │   ├── src/jobs.rs         # Archive jobs vs. installing an update (one lock)
 │   ├── Cargo.toml          # Rust dependencies
 │   └── capabilities/       # Tauri permissions
@@ -31,6 +32,15 @@ arcvault/
 - Uses Rust `zip` crate instead of `ditto` command
 - Reason: `ditto` does not set UTF-8 Language Encoding Flag (bit 11), causing garbled Japanese filenames on Windows
 - The `zip` crate automatically sets this flag
+
+### A ZIP Gets Its Name When It Is Complete
+
+`zip_folder` / `zip_files` write to `<name>.processing.zip` (`src-tauri/src/pending_zip.rs`) and
+rename it to `<name>.zip` after the archive is finalized, so the app dying halfway does not
+leave a truncated `<name>.zip`. A job that fails deletes its `.processing.zip`; one left by a
+crash stays (it cannot be told from another process's running job), and the next job then uses
+`<name>_1.processing.zip`. The free final name (`<name>_1.zip`, ...) is picked at the rename, not at
+the start, and reserved with an empty file because a rename replaces an existing target.
 
 ### Tauri Commands
 
